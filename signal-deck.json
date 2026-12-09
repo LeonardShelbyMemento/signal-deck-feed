@@ -1,0 +1,17 @@
+{
+  "action": "WAIT",
+  "price": "7240.50",
+  "contract": "ESZ26 / MESZ26",
+  "session": "ETH-Globex",
+  "confidence": "HIGH",
+  "asOf": "2026-12-09T00:57:00Z",
+  "note": "FOMC Wed + CPI Thu. Stand aside.",
+  "events": [
+    { "name": "FOMC decision", "time": "2026-12-09T19:00:00Z", "noTradeFrom": "2026-12-09T18:45:00Z", "noTradeTo": "2026-12-09T20:00:00Z" },
+    { "name": "Warsh presser", "time": "2026-12-09T19:30:00Z" },
+    { "name": "November CPI", "time": "2026-12-10T13:30:00Z", "noTradeFrom": "2026-12-10T13:00:00Z", "noTradeTo": "2026-12-10T14:00:00Z" },
+    { "name": "ES roll (usual)", "time": "2026-12-10T14:30:00Z" },
+    { "name": "Funding deadline", "time": "2026-12-11T22:00:00Z" },
+    { "name": "ESZ26 expiry", "time": "2026-12-18T14:30:00Z" }
+  ]
+}
