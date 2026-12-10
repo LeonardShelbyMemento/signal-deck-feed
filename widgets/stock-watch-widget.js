@@ -1,5 +1,17 @@
 // Stock Watch: watchlist widget for Scriptable (iOS), companion to Signal Deck.
-// Not financial advice. Quotes come from Yahoo Finance's public chart endpoint and can
+// Makes one call per stock: BUY, SELL or WAIT. Paper trading only. Not financial advice.
+//
+// How the call is made (all computed on the phone from real Yahoo data, nothing assumed):
+//   4 inputs each vote +1 (bullish), -1 (bearish) or 0 (no data / neutral):
+//     TREND  price vs 50-day average            (daily closes)
+//     MACD   MACD(12,26,9) line vs its signal    (daily closes)
+//     RSI    RSI(14) above 55 / below 45         (daily closes)
+//     VWAP   price vs today's session VWAP       (5-min bars; 0 if no volume or no bars)
+//   BUY  when the score is +3 or more and RSI < 70 (not overbought)
+//   SELL when the score is -3 or less and RSI > 30 (not oversold)
+//   WAIT otherwise, or when there's not enough history. WAIT is a normal answer.
+//   A manual call in watchlist.json / stock-watch.json ("calls": {"AAPL": "WAIT"}) overrides it.
+// Quotes come from Yahoo Finance's public chart endpoint and can
 // be delayed (usually ~15 min for some exchanges, real-time for most US stocks).
 //
 // Which tickers to show, in this order:
@@ -7,7 +19,7 @@
 //      or a read-only GitHub token for FEED_REPO (reads watchlist.json there)
 //   2. iCloud Drive > Scriptable > stock-watch.json  ({"tickers": ["AAPL", ...]})
 //   3. DEFAULT_TICKERS below
-// Sizes: small (3 rows), medium (5 rows), large (12 rows), lock-screen rectangular/inline.
+// Sizes: small (3 rows), medium (5 rows), large (7 rows with reasons), lock-screen rectangular/inline.
 // Tap the widget to open the first ticker on Yahoo Finance.
 
 const FEED_REPO = "LeonardShelbyMemento/signal-deck-feed";
@@ -31,6 +43,15 @@ const C = {
 function cleanList(list) {
   return (list || []).map(t => String(t).trim().toUpperCase()).filter(t => /^[A-Z0-9.^=\-]{1,15}$/.test(t));
 }
+let MANUAL = {};
+function readManual(j) {
+  const out = {};
+  for (const [k, v] of Object.entries((j && j.calls) || {})) {
+    const a = String(v && v.action || v).toUpperCase();
+    if (["BUY", "SELL", "WAIT"].includes(a)) out[k.toUpperCase()] = a;
+  }
+  return out;
+}
 async function loadTickers() {
   const param = (args.widgetParameter || "").trim();
   if (param.startsWith("github_pat_") || param.startsWith("ghp_")) {
@@ -39,6 +60,7 @@ async function loadTickers() {
       r.headers = { Authorization: "Bearer " + param, Accept: "application/vnd.github.raw+json", "User-Agent": "stock-watch-widget" };
       const j = await r.loadJSON();
       const l = cleanList(j && j.tickers);
+      MANUAL = readManual(j);
       if (l.length) return l;
     } catch (e) {}
   } else if (param) {
@@ -50,7 +72,9 @@ async function loadTickers() {
     const p = fm.joinPath(fm.documentsDirectory(), "stock-watch.json");
     if (fm.fileExists(p)) {
       if (!fm.isFileDownloaded(p)) await fm.downloadFileFromiCloud(p);
-      const l = cleanList(JSON.parse(fm.readString(p)).tickers);
+      const j = JSON.parse(fm.readString(p));
+      const l = cleanList(j.tickers);
+      MANUAL = Object.assign(readManual(j), MANUAL);
       if (l.length) return l;
     }
   } catch (e) {}
@@ -58,18 +82,25 @@ async function loadTickers() {
 }
 
 // ---------- quotes ----------
-async function fetchQuote(sym) {
-  const url = "https://query1.finance.yahoo.com/v8/finance/chart/" + encodeURIComponent(sym) +
-    "?range=1d&interval=5m&includePrePost=false";
-  const r = new Request(url);
+async function chart(sym, query) {
+  const r = new Request("https://query1.finance.yahoo.com/v8/finance/chart/" + encodeURIComponent(sym) + "?" + query);
   r.headers = { "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)" };
   r.timeoutInterval = 12;
   const j = await r.loadJSON();
   const res = j && j.chart && j.chart.result && j.chart.result[0];
   if (!res) throw new Error((j && j.chart && j.chart.error && j.chart.error.description) || "no data");
+  return res;
+}
+function series(res, k) {
+  return (res.indicators && res.indicators.quote && res.indicators.quote[0] && res.indicators.quote[0][k]) || [];
+}
+async function fetchQuote(sym) {
+  const [res, daily] = await Promise.all([
+    chart(sym, "range=1d&interval=5m&includePrePost=false"),
+    chart(sym, "range=6mo&interval=1d").catch(() => null)
+  ]);
   const m = res.meta || {};
-  const closes = ((res.indicators && res.indicators.quote && res.indicators.quote[0] && res.indicators.quote[0].close) || [])
-    .filter(v => typeof v === "number");
+  const closes = series(res, "close").filter(v => typeof v === "number");
   const price = typeof m.regularMarketPrice === "number" ? m.regularMarketPrice : closes[closes.length - 1];
   const prev = typeof m.chartPreviousClose === "number" ? m.chartPreviousClose : m.previousClose;
   if (typeof price !== "number") throw new Error("no price");
@@ -78,10 +109,73 @@ async function fetchQuote(sym) {
     chg: typeof prev === "number" ? price - prev : null,
     pct: typeof prev === "number" && prev ? (price - prev) / prev * 100 : null,
     spark: closes,
+    vwap: sessionVwap(res),
+    daily: daily ? series(daily, "close").filter(v => typeof v === "number") : [],
     time: m.regularMarketTime ? new Date(m.regularMarketTime * 1000) : new Date(),
     ccy: m.currency || "USD"
   };
 }
+// ---------- indicators (standard formulas; return null when there isn't enough data) ----------
+function sma(a, n) { return a.length >= n ? a.slice(-n).reduce((x, y) => x + y, 0) / n : null; }
+function emaSeries(a, n) {
+  if (a.length < n) return [];
+  const k = 2 / (n + 1), out = [];
+  let e = a.slice(0, n).reduce((x, y) => x + y, 0) / n;
+  out[n - 1] = e;
+  for (let i = n; i < a.length; i++) { e = a[i] * k + e * (1 - k); out[i] = e; }
+  return out;
+}
+function macd(a) {
+  if (a.length < 35) return null;
+  const e12 = emaSeries(a, 12), e26 = emaSeries(a, 26), line = [];
+  for (let i = 25; i < a.length; i++) line.push(e12[i] - e26[i]);
+  const sig = emaSeries(line, 9);
+  return { line: line[line.length - 1], signal: sig[sig.length - 1] };
+}
+function rsi(a, n = 14) { // Wilder
+  if (a.length < n + 1) return null;
+  let g = 0, l = 0;
+  for (let i = 1; i <= n; i++) { const d = a[i] - a[i - 1]; if (d > 0) g += d; else l -= d; }
+  g /= n; l /= n;
+  for (let i = n + 1; i < a.length; i++) {
+    const d = a[i] - a[i - 1];
+    g = (g * (n - 1) + Math.max(d, 0)) / n; l = (l * (n - 1) + Math.max(-d, 0)) / n;
+  }
+  return l === 0 ? 100 : 100 - 100 / (1 + g / l);
+}
+function sessionVwap(res) {
+  const h = series(res, "high"), lo = series(res, "low"), c = series(res, "close"), v = series(res, "volume");
+  let pv = 0, vol = 0;
+  for (let i = 0; i < c.length; i++) {
+    if ([h[i], lo[i], c[i], v[i]].every(x => typeof x === "number") && v[i] > 0) { pv += (h[i] + lo[i] + c[i]) / 3 * v[i]; vol += v[i]; }
+  }
+  return vol > 0 ? pv / vol : null;
+}
+function makeCall(q, manual) {
+  const d = q.daily || [];
+  // use the live price as today's close so indicators reflect now
+  const closes = d.length ? d.slice(0, -1).concat([q.price]) : [];
+  const ma50 = sma(closes, 50), m = macd(closes), r = rsi(closes);
+  const votes = {
+    TREND: ma50 == null ? 0 : q.price > ma50 ? 1 : q.price < ma50 ? -1 : 0,
+    MACD: m == null ? 0 : m.line > m.signal ? 1 : m.line < m.signal ? -1 : 0,
+    RSI: r == null ? 0 : r > 55 ? 1 : r < 45 ? -1 : 0,
+    VWAP: q.vwap == null ? 0 : q.price > q.vwap ? 1 : q.price < q.vwap ? -1 : 0
+  };
+  const score = votes.TREND + votes.MACD + votes.RSI + votes.VWAP;
+  let action = "WAIT", why;
+  if (ma50 == null || m == null || r == null) why = "Not enough history";
+  else if (score >= 3 && r < 70) action = "BUY";
+  else if (score <= -3 && r > 30) action = "SELL";
+  else if (score >= 3) why = "Overbought (RSI " + r.toFixed(0) + ")";
+  else if (score <= -3) why = "Oversold (RSI " + r.toFixed(0) + ")";
+  else why = "Mixed signals";
+  if (manual) { action = manual; why = "Manual call"; }
+  const arrow = v => v > 0 ? "↑" : v < 0 ? "↓" : "·";
+  const detail = Object.keys(votes).map(k => arrow(votes[k]) + (k === "RSI" && r != null ? "RSI " + r.toFixed(0) : k)).join(" ");
+  return { action, score, rsi: r, why: why || (action === "BUY" ? "Trend + momentum up" : "Trend + momentum down"), detail };
+}
+
 function cacheFile() { const fm = FileManager.local(); return { fm, p: fm.joinPath(fm.cacheDirectory(), CACHE) }; }
 function readCache() {
   try { const { fm, p } = cacheFile(); return fm.fileExists(p) ? JSON.parse(fm.readString(p)) : {}; } catch (e) { return {}; }
@@ -99,6 +193,7 @@ async function loadQuotes(tickers) {
     }
   }));
   writeCache(cache);
+  for (const q of out) if (!q.error) q.call = makeCall(q, MANUAL[q.sym]);
   return out;
 }
 
@@ -140,6 +235,16 @@ function fmtPct(v) { return typeof v === "number" ? (v >= 0 ? "+" : "") + v.toFi
 function fmtChg(v, ref) {
   if (typeof v !== "number") return "";
   return (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(ref < 1 ? 4 : 2);
+}
+function actionColor(a) { return a === "BUY" ? C.green : a === "SELL" ? C.red : new Color("#ffffff", 0.85); }
+function actionPill(stack, a, size, width) {
+  const p = stack.addStack();
+  if (width) p.size = new Size(width, size + 7);
+  p.cornerRadius = 5; p.centerAlignContent();
+  p.backgroundColor = a === "WAIT" ? new Color("#ffffff", 0.18) : actionColor(a);
+  p.setPadding(0, 5, 0, 5);
+  p.addSpacer(); txt(p, a, size, a === "WAIT" ? C.white : new Color("#0b1520"), "bold"); p.addSpacer();
+  return p;
 }
 function dirColor(q) { return typeof q.pct !== "number" ? C.dim : q.pct >= 0 ? C.green : C.red; }
 
@@ -213,25 +318,23 @@ function row(w, q, opts) {
   const r = w.addStack(); r.centerAlignContent();
   const name = r.addStack(); name.size = new Size(opts.symW, 0);
   txt(name, q.sym.replace(/-USD$/, ""), opts.size, C.white, "bold");
-  if (opts.spark && !q.error) {
+  if (q.error) { r.addSpacer(); txt(r, "n/a", opts.size - 1, C.faint); return; }
+  if (opts.spark) {
     r.addSpacer(4);
     const img = r.addImage(sparkline(q, opts.sparkW, opts.sparkH));
     img.imageSize = new Size(opts.sparkW, opts.sparkH);
   }
   r.addSpacer();
-  if (q.error) { txt(r, "n/a", opts.size - 1, C.faint); return; }
-  const right = r.addStack(); right.layoutVertically();
-  const p = right.addStack(); p.addSpacer();
-  txt(p, fmtPrice(q.price) + (q.stale ? "*" : ""), opts.size, C.white, "semi", true);
-  if (opts.twoLine) {
-    const c = right.addStack(); c.addSpacer();
-    txt(c, fmtChg(q.chg, q.price) + "  " + fmtPct(q.pct), opts.size - 3, dirColor(q), "semi", true);
-  } else {
-    r.addSpacer(6);
-    const pill = r.addStack();
-    pill.size = new Size(opts.pillW, opts.size + 6);
-    pill.cornerRadius = 5; pill.backgroundColor = dirColor(q); pill.centerAlignContent();
-    pill.addSpacer(); txt(pill, fmtPct(q.pct), opts.size - 2, new Color("#0b1520"), "bold", true); pill.addSpacer();
+  const mid = r.addStack(); mid.layoutVertically();
+  const p = mid.addStack(); p.addSpacer();
+  txt(p, fmtPrice(q.price) + (q.stale ? "*" : ""), opts.size - 1, C.white, "semi", true);
+  const c = mid.addStack(); c.addSpacer();
+  txt(c, (opts.chg ? fmtChg(q.chg, q.price) + " " : "") + fmtPct(q.pct), opts.size - 4, dirColor(q), "semi", true);
+  r.addSpacer(6);
+  actionPill(r, q.call.action, opts.size - 3, opts.pillW);
+  if (opts.detail) {
+    const d = w.addStack(); d.addSpacer(opts.symW);
+    txt(d, q.call.detail + "  ·  " + q.call.why, 9, C.dim);
   }
 }
 
@@ -239,7 +342,7 @@ function row(w, q, opts) {
 async function build() {
   const fam = config.widgetFamily || "medium";
   const tickers = await loadTickers();
-  const rowsFor = { small: 3, medium: 5, large: 12, accessoryRectangular: 3, accessoryInline: 2 };
+  const rowsFor = { small: 3, medium: 5, large: 7, accessoryRectangular: 3, accessoryInline: 2 };
   const shown = tickers.slice(0, rowsFor[fam] || 5);
   const quotes = await loadQuotes(shown);
   const now = new Date(), mkt = marketState(now);
@@ -250,7 +353,7 @@ async function build() {
   w.url = "https://finance.yahoo.com/quote/" + encodeURIComponent(shown[0] || "SPY");
 
   if (fam === "accessoryInline") {
-    w.addText(quotes.map(q => q.error ? q.sym + " n/a" : `${q.sym} ${fmtPct(q.pct)}`).join("  "));
+    w.addText(quotes.map(q => q.error ? q.sym + " n/a" : `${q.sym} ${q.call.action}`).join("  "));
     return w;
   }
   if (fam === "accessoryRectangular") {
@@ -258,7 +361,7 @@ async function build() {
       const r = w.addStack();
       const s = r.addText(q.sym); s.font = Font.boldSystemFont(12);
       r.addSpacer();
-      const v = r.addText(q.error ? "n/a" : `${fmtPrice(q.price)} ${fmtPct(q.pct)}`);
+      const v = r.addText(q.error ? "n/a" : `${q.call.action}  ${fmtPrice(q.price)} ${fmtPct(q.pct)}`);
       v.font = Font.mediumMonospacedSystemFont(12); v.minimumScaleFactor = 0.6; v.lineLimit = 1;
     }
     return w;
@@ -274,14 +377,14 @@ async function build() {
   const footer = () => {
     const f = w.addStack();
     const stale = quotes.some(q => q.stale);
-    txt(f, (latest ? "As of " + fmtTimeET(new Date(latest)) : "No quotes") + (stale ? "  *cached" : ""), 9, C.faint);
+    txt(f, (latest ? "As of " + fmtTimeET(new Date(latest)) : "No quotes") + (stale ? "  *cached" : "") + "  ·  Paper only", 9, C.faint);
   };
 
   if (fam === "small") {
     w.setPadding(12, 12, 10, 12);
-    header("WATCH");
+    header("CALLS");
     w.addSpacer(6);
-    quotes.forEach((q, i) => { if (i) w.addSpacer(5); row(w, q, { size: 13, symW: 46, twoLine: true }); });
+    quotes.forEach((q, i) => { if (i) w.addSpacer(5); row(w, q, { size: 13, symW: 40, pillW: 40 }); });
     w.addSpacer();
     footer();
     return w;
@@ -291,7 +394,7 @@ async function build() {
     w.setPadding(14, 16, 12, 16);
     header("STOCK WATCH");
     w.addSpacer(8);
-    quotes.forEach((q, i) => { if (i) w.addSpacer(4); row(w, q, { size: 14, symW: 58, spark: true, sparkW: 110, sparkH: 18, pillW: 70 }); });
+    quotes.forEach((q, i) => { if (i) w.addSpacer(3); row(w, q, { size: 14, symW: 56, spark: true, sparkW: 90, sparkH: 18, pillW: 48, chg: true, detail: true }); });
     w.addSpacer();
     footer();
     return w;
@@ -301,7 +404,7 @@ async function build() {
   w.setPadding(12, 16, 10, 16);
   header("STOCK WATCH");
   w.addSpacer(5);
-  quotes.forEach((q, i) => { if (i) w.addSpacer(2); row(w, q, { size: 13, symW: 52, spark: true, sparkW: 96, sparkH: 15, pillW: 66 }); });
+  quotes.forEach((q, i) => { if (i) w.addSpacer(2); row(w, q, { size: 13, symW: 48, spark: true, sparkW: 72, sparkH: 15, pillW: 44 }); });
   w.addSpacer();
   footer();
   return w;

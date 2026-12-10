@@ -1,3 +1,4 @@
 {
-  "tickers": ["SPY", "QQQ", "AAPL", "NVDA", "MSFT", "TSLA"]
+  "tickers": ["SPY", "QQQ", "AAPL", "NVDA", "MSFT", "TSLA"],
+  "calls": {}
 }
