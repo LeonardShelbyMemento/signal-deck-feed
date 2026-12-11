@@ -7,6 +7,7 @@
 //     MACD   MACD(12,26,9) line vs its signal    (daily closes)
 //     RSI    RSI(14) above 55 / below 45         (daily closes)
 //     VWAP   price vs today's session VWAP       (5-min bars; 0 if no volume or no bars)
+//            crypto: rolling 24h VWAP instead (trades 24/7, no session)
 //   BUY  when the score is +3 or more and RSI < 70 (not overbought)
 //   SELL when the score is -3 or less and RSI > 30 (not oversold)
 //   WAIT otherwise, or when there's not enough history. WAIT is a normal answer.
@@ -19,11 +20,18 @@
 //      or a read-only GitHub token for FEED_REPO (reads watchlist.json there)
 //   2. iCloud Drive > Scriptable > stock-watch.json  ({"tickers": ["AAPL", ...]})
 //   3. DEFAULT_TICKERS below
+//
+// Crypto: add symbols like BTC-USD, ETH-USD, SOL-USD to any list, or set the Widget
+// Parameter to just  crypto  for DEFAULT_CRYPTO, or  crypto: BTC, ETH, LINK  (adds -USD).
+// Crypto rows use a rolling 24h window for % change, sparkline and VWAP, and the 50-day
+// average is 50 calendar days. Yahoo's crypto volume can be missing; then VWAP is neutral.
 // Sizes: small (3 rows), medium (5 rows), large (7 rows with reasons), lock-screen rectangular/inline.
 // Tap the widget to open the first ticker on Yahoo Finance.
 
 const FEED_REPO = "LeonardShelbyMemento/signal-deck-feed";
 const DEFAULT_TICKERS = ["SPY", "QQQ", "AAPL", "NVDA", "MSFT", "TSLA"];
+const DEFAULT_CRYPTO = ["BTC-USD", "ETH-USD", "SOL-USD", "XRP-USD", "DOGE-USD", "ADA-USD", "AVAX-USD"];
+function isCrypto(sym) { return /-(USD|USDT|USDC|EUR|GBP)$/.test(sym); }
 const REFRESH_MIN = 10;       // iOS treats this as a hint; real refresh is often 15+ min
 const CACHE = "stock-watch-cache.json";
 
@@ -63,6 +71,11 @@ async function loadTickers() {
       MANUAL = readManual(j);
       if (l.length) return l;
     } catch (e) {}
+  } else if (/^crypto\b/i.test(param)) {
+    const rest = param.replace(/^crypto\s*:?/i, "").trim();
+    if (!rest) return DEFAULT_CRYPTO;
+    const l = cleanList(rest.split(/[,\s]+/)).map(t => t.includes("-") ? t : t + "-USD");
+    if (l.length) return l;
   } else if (param) {
     const l = cleanList(param.split(/[,\s]+/));
     if (l.length) return l;
@@ -94,21 +107,41 @@ async function chart(sym, query) {
 function series(res, k) {
   return (res.indicators && res.indicators.quote && res.indicators.quote[0] && res.indicators.quote[0][k]) || [];
 }
+// Crypto trades 24/7: keep only the 5-min bars of the last 24 hours, and use the
+// close just before that window as the "previous" price (a rolling 24h change).
+function last24h(res) {
+  const ts = res.timestamp || [], cut = Date.now() / 1000 - 24 * 3600;
+  let i0 = ts.findIndex(t => t >= cut);
+  if (i0 < 0) i0 = ts.length;
+  const q = (res.indicators && res.indicators.quote && res.indicators.quote[0]) || {};
+  const slice = k => (q[k] || []).slice(i0);
+  const before = (q.close || []).slice(0, i0).filter(v => typeof v === "number");
+  return {
+    res: { indicators: { quote: [{ close: slice("close"), high: slice("high"), low: slice("low"), volume: slice("volume") }] } },
+    prev: before.length ? before[before.length - 1] : null
+  };
+}
 async function fetchQuote(sym) {
-  const [res, daily] = await Promise.all([
-    chart(sym, "range=1d&interval=5m&includePrePost=false"),
+  const crypto = isCrypto(sym);
+  const [raw, daily] = await Promise.all([
+    chart(sym, crypto ? "range=2d&interval=5m" : "range=1d&interval=5m&includePrePost=false"),
     chart(sym, "range=6mo&interval=1d").catch(() => null)
   ]);
-  const m = res.meta || {};
+  const m = raw.meta || {};
+  const w24 = crypto ? last24h(raw) : null;
+  const res = w24 ? w24.res : raw;
   const closes = series(res, "close").filter(v => typeof v === "number");
   const price = typeof m.regularMarketPrice === "number" ? m.regularMarketPrice : closes[closes.length - 1];
-  const prev = typeof m.chartPreviousClose === "number" ? m.chartPreviousClose : m.previousClose;
+  const prev = w24 && typeof w24.prev === "number" ? w24.prev
+    : typeof m.chartPreviousClose === "number" ? m.chartPreviousClose : m.previousClose;
   if (typeof price !== "number") throw new Error("no price");
   return {
     sym, price, prev,
     chg: typeof prev === "number" ? price - prev : null,
     pct: typeof prev === "number" && prev ? (price - prev) / prev * 100 : null,
     spark: closes,
+    crypto,
+    bars: crypto ? 288 : 78,
     vwap: sessionVwap(res),
     daily: daily ? series(daily, "close").filter(v => typeof v === "number") : [],
     time: m.regularMarketTime ? new Date(m.regularMarketTime * 1000) : new Date(),
@@ -234,7 +267,8 @@ function fmtPrice(v) {
 function fmtPct(v) { return typeof v === "number" ? (v >= 0 ? "+" : "") + v.toFixed(2) + "%" : "—"; }
 function fmtChg(v, ref) {
   if (typeof v !== "number") return "";
-  return (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(ref < 1 ? 4 : 2);
+  const [i, f] = Math.abs(v).toFixed(ref < 1 ? 4 : 2).split(".");
+  return (v >= 0 ? "+" : "−") + i.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + "." + f;
 }
 function actionColor(a) { return a === "BUY" ? C.green : a === "SELL" ? C.red : new Color("#ffffff", 0.85); }
 function actionPill(stack, a, size, width) {
@@ -281,8 +315,9 @@ function sparkline(q, w, h) {
     const by = y(q.prev);
     for (let x = 0; x < w; x += 5) dc.fillRect(new Rect(x, by - 0.5, 2.5, 1));
   }
-  // assume a full 6.5h session of 5-min bars (78) so a partial day draws partway across
-  const span = Math.max(pts.length - 1, 77);
+  // stocks: a full 6.5h session is 78 five-minute bars, so a partial day draws partway;
+  // crypto: a rolling 24h window is 288 bars
+  const span = Math.max(pts.length - 1, (q.bars || 78) - 1);
   const path = new Path();
   pts.forEach((v, i) => { const p = new Point(i / span * w, y(v)); i ? path.addLine(p) : path.move(p); });
   dc.addPath(path);
@@ -345,7 +380,9 @@ async function build() {
   const rowsFor = { small: 3, medium: 5, large: 7, accessoryRectangular: 3, accessoryInline: 2 };
   const shown = tickers.slice(0, rowsFor[fam] || 5);
   const quotes = await loadQuotes(shown);
-  const now = new Date(), mkt = marketState(now);
+  const now = new Date();
+  const allCrypto = shown.length && shown.every(isCrypto);
+  const mkt = allCrypto ? { text: "24/7", color: C.chipOk } : marketState(now);
   const latest = quotes.filter(q => q.time).map(q => +q.time).sort((a, b) => b - a)[0];
 
   const w = new ListWidget();
@@ -382,7 +419,7 @@ async function build() {
 
   if (fam === "small") {
     w.setPadding(12, 12, 10, 12);
-    header("CALLS");
+    header(allCrypto ? "CRYPTO" : "CALLS");
     w.addSpacer(6);
     quotes.forEach((q, i) => { if (i) w.addSpacer(5); row(w, q, { size: 13, symW: 40, pillW: 40 }); });
     w.addSpacer();
@@ -392,7 +429,7 @@ async function build() {
 
   if (fam === "large") {
     w.setPadding(14, 16, 12, 16);
-    header("STOCK WATCH");
+    header(allCrypto ? "CRYPTO WATCH · 24H" : "STOCK WATCH");
     w.addSpacer(8);
     quotes.forEach((q, i) => { if (i) w.addSpacer(3); row(w, q, { size: 14, symW: 56, spark: true, sparkW: 90, sparkH: 18, pillW: 48, chg: true, detail: true }); });
     w.addSpacer();
@@ -402,7 +439,7 @@ async function build() {
 
   // medium (default)
   w.setPadding(12, 16, 10, 16);
-  header("STOCK WATCH");
+  header(allCrypto ? "CRYPTO WATCH · 24H" : "STOCK WATCH");
   w.addSpacer(5);
   quotes.forEach((q, i) => { if (i) w.addSpacer(2); row(w, q, { size: 13, symW: 48, spark: true, sparkW: 72, sparkH: 15, pillW: 44 }); });
   w.addSpacer();
