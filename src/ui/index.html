@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:">
+  <title>Edge Deck</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="logo">◆</span> Edge Deck <span class="badge paper">PAPER</span></div>
+    <div id="market" class="market">Loading…</div>
+    <div class="spacer"></div>
+    <label class="switch" title="Place paper orders automatically in the last minutes before the close">
+      <input type="checkbox" id="autoTrade"><span class="slider"></span><span>Auto-trade</span>
+    </label>
+    <button id="refresh" class="btn ghost">Refresh</button>
+    <span id="updated" class="muted small"></span>
+  </header>
+  <nav class="tabs">
+    <button data-tab="live" class="active">Live</button>
+    <button data-tab="backtest">Backtest</button>
+    <button data-tab="trades">Trades</button>
+    <button data-tab="settings">Settings</button>
+  </nav>
+  <main>
+    <section id="tab-live" class="tab active">
+      <div class="live">
+        <div id="setups" class="setups"></div>
+        <aside class="side">
+          <div class="panel">
+            <h3>Paper account</h3>
+            <div id="account" class="account"></div>
+          </div>
+          <div class="panel">
+            <h3>Open positions</h3>
+            <div id="positions"></div>
+          </div>
+          <div class="panel">
+            <h3>Activity</h3>
+            <ul id="events" class="events"></ul>
+          </div>
+        </aside>
+      </div>
+      <div id="errors" class="errors"></div>
+    </section>
+
+    <section id="tab-backtest" class="tab">
+      <div class="panel">
+        <div class="row gap">
+          <label>Setup <select id="btSetup"></select></label>
+          <label>Symbol <input id="btSymbol" value="SPY" size="8"></label>
+          <label>From <input id="btFrom" type="date" value="2010-01-01"></label>
+          <button id="btRun" class="btn">Run backtest</button>
+          <span id="btStatus" class="muted"></span>
+        </div>
+        <p class="muted small">Close-to-close, 0.03% round-trip cost, dividend-adjusted daily prices from Yahoo. Same rules the live deck trades.</p>
+      </div>
+      <div id="btResult"></div>
+    </section>
+
+    <section id="tab-trades" class="tab">
+      <div class="panel"><h3>Closed paper trades</h3><div id="tradesTable"></div></div>
+    </section>
+
+    <section id="tab-settings" class="tab">
+      <div class="panel">
+        <h3>Trading</h3>
+        <div class="form">
+          <label>Mode <span class="badge paper">PAPER ONLY</span> <span class="muted small">Real broker connection is locked in this version.</span></label>
+          <label>Paper dollars per position <input id="sDollars" type="number" min="100" step="100"></label>
+          <label>A+ size multiplier <input id="sAPlus" type="number" min="0.5" max="3" step="0.25"></label>
+          <label>Act when this many minutes are left before the close <input id="sWindow" type="number" min="2" max="60"></label>
+          <label>Paper starting cash <input id="sCash" type="number" min="1000" step="1000"></label>
+          <label class="check"><input id="sNotify" type="checkbox"> Desktop notifications for signals and fills</label>
+          <label class="check"><input id="sBackground" type="checkbox"> Keep running in the tray when the window is closed</label>
+          <label class="check"><input id="sStartup" type="checkbox"> Start with Windows (hidden in the tray)</label>
+        </div>
+        <div class="row gap"><button id="saveSettings" class="btn">Save</button><button id="resetPaper" class="btn danger ghost">Reset paper account</button><span id="saveStatus" class="muted"></span></div>
+      </div>
+      <div class="panel">
+        <h3>Setups</h3>
+        <div id="setupSettings"></div>
+      </div>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>
