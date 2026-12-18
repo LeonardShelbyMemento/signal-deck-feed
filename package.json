@@ -1,0 +1,28 @@
+{
+  "name": "edge-deck",
+  "productName": "Edge Deck",
+  "version": "0.1.0",
+  "description": "Desktop trading deck: live status of selective S&P setups, paper trading, broker-ready.",
+  "main": "src/main/main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.js",
+    "backtest": "node scripts/backtest.js",
+    "status": "node scripts/status.js",
+    "dist:win": "electron-builder --win nsis portable --x64"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.edgedeck.app",
+    "productName": "Edge Deck",
+    "files": ["src/**/*", "build/icon.png", "package.json"],
+    "directories": { "output": "dist" },
+    "win": { "icon": "build/icon.png" },
+    "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true, "createDesktopShortcut": true },
+    "portable": { "artifactName": "EdgeDeck-portable-${version}.exe" }
+  }
+}
